@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "Examly PDF Downloader",
+  "version": "1.0.0",
+  "description": "Captures PDF bytes from active page/viewer sessions and downloads them cleanly.",
+  "permissions": ["downloads", "webNavigation"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["interceptor.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true,
+      "match_about_blank": true,
+      "match_origin_as_fallback": true
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["bridge.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true,
+      "match_origin_as_fallback": true
+    }
+  ],
+  "action": {
+    "default_title": "Download captured PDF"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}

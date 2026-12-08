@@ -3,6 +3,12 @@
   "name": "Parul eLearning & Examly Downloader",
   "version": "1.6.1",
   "description": "Personal Chrome extension for downloading PDF, PPT, and PPTX course materials from Parul University eLearning and Examly sessions.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
   "permissions": ["downloads", "webNavigation"],
   "host_permissions": ["http://*/*", "https://*/*"],
   "content_scripts": [
@@ -25,7 +31,13 @@
     }
   ],
   "action": {
-    "default_title": "Download captured PDF/PPT"
+    "default_title": "Download captured PDF/PPT",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
   },
   "background": {
     "service_worker": "background.js"

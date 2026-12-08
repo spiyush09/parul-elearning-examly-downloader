@@ -8,18 +8,28 @@
   const origXhrSend = XMLHttpRequest.prototype.send;
   const origCreateObjectURL = URL.createObjectURL;
 
+  const MIME_PDF = "application/pdf";
+  const MIME_PPT = "application/vnd.ms-powerpoint";
+  const MIME_PPTX =
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+
   let captured = null;
+  let activeSourceUrl = "";
   const candidates = new Map();
 
-  function isPdfMagic(bufferOrView) {
-    if (!bufferOrView) return false;
-    const view =
-      bufferOrView instanceof Uint8Array
-        ? bufferOrView
-        : new Uint8Array(bufferOrView);
-    if (view.byteLength < 5) return false;
-    const limit = Math.min(view.byteLength - 4, 64);
-    for (let i = 0; i < limit; i++) {
+  function toUint8(bufferOrView) {
+    if (!bufferOrView) return null;
+    return bufferOrView instanceof Uint8Array
+      ? bufferOrView
+      : new Uint8Array(bufferOrView);
+  }
+
+  function hasMagicHead(bufferOrView) {
+    const view = toUint8(bufferOrView);
+    if (!view || view.byteLength < 5) return false;
+
+    const pdfLimit = Math.min(view.byteLength - 4, 64);
+    for (let i = 0; i < pdfLimit; i++) {
       if (
         view[i] === 0x25 &&
         view[i + 1] === 0x50 &&
@@ -27,10 +37,121 @@
         view[i + 3] === 0x46 &&
         view[i + 4] === 0x2d
       ) {
-        return true;
+        return "PDF";
       }
     }
+
+    if (
+      view[0] === 0x50 &&
+      view[1] === 0x4b &&
+      view[2] === 0x03 &&
+      view[3] === 0x04
+    ) {
+      return "ZIP";
+    }
+
+    if (
+      view.byteLength >= 8 &&
+      view[0] === 0xd0 &&
+      view[1] === 0xcf &&
+      view[2] === 0x11 &&
+      view[3] === 0xe0 &&
+      view[4] === 0xa1 &&
+      view[5] === 0xb1 &&
+      view[6] === 0x1a &&
+      view[7] === 0xe1
+    ) {
+      return "OLE2";
+    }
+
     return false;
+  }
+
+  function containsSequence(view, pattern) {
+    if (!view || view.byteLength < pattern.length) return false;
+    let pos = 0;
+    const first = pattern[0];
+    while ((pos = view.indexOf(first, pos)) !== -1) {
+      if (pos + pattern.length > view.byteLength) return false;
+      let match = true;
+      for (let j = 1; j < pattern.length; j++) {
+        if (view[pos + j] !== pattern[j]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) return true;
+      pos += 1;
+    }
+    return false;
+  }
+
+  function containsAscii(view, str) {
+    const pattern = [];
+    for (let i = 0; i < str.length; i++) pattern.push(str.charCodeAt(i));
+    return containsSequence(view, pattern);
+  }
+
+  function containsUtf16Le(view, str) {
+    const pattern = [];
+    for (let i = 0; i < str.length; i++) {
+      pattern.push(str.charCodeAt(i) & 0xff, (str.charCodeAt(i) >> 8) & 0xff);
+    }
+    return containsSequence(view, pattern);
+  }
+
+  function inferDocInfoFromMetadata(contentType, contentDisposition, url) {
+    const ct = (contentType || "").toLowerCase();
+    const cd = (contentDisposition || "").toLowerCase();
+    const u = (url || "").toLowerCase().split("#")[0].split("?")[0];
+
+    if (ct.includes("presentationml") || cd.includes(".pptx") || u.endsWith(".pptx")) {
+      return { kind: "PPTX", ext: ".pptx", mime: MIME_PPTX };
+    }
+    if (
+      ct.includes("ms-powerpoint") ||
+      ct.includes("powerpoint") ||
+      cd.includes(".ppt") ||
+      u.endsWith(".ppt")
+    ) {
+      return { kind: "PPT", ext: ".ppt", mime: MIME_PPT };
+    }
+    if (ct.includes("pdf") || cd.includes(".pdf") || u.endsWith(".pdf")) {
+      return { kind: "PDF", ext: ".pdf", mime: MIME_PDF };
+    }
+    return null;
+  }
+
+  function detectDocumentType(bufferOrView, contentType, contentDisposition, url) {
+    const view = toUint8(bufferOrView);
+    const magic = hasMagicHead(view);
+    if (!magic) return null;
+
+    if (magic === "PDF") {
+      return { kind: "PDF", ext: ".pdf", mime: MIME_PDF };
+    }
+
+    const metaHint = inferDocInfoFromMetadata(contentType, contentDisposition, url);
+
+    if (magic === "ZIP") {
+      if (metaHint?.kind === "PPTX" || containsAscii(view, "ppt/")) {
+        return { kind: "PPTX", ext: ".pptx", mime: MIME_PPTX };
+      }
+      return null;
+    }
+
+    if (magic === "OLE2") {
+      if (
+        metaHint?.kind === "PPT" ||
+        containsUtf16Le(view, "PowerPoint") ||
+        containsAscii(view, "PowerPoint")
+      ) {
+        return { kind: "PPT", ext: ".ppt", mime: MIME_PPT };
+      }
+      return null;
+    }
+
+    return null;
   }
 
   function parseContentDisposition(headerValue) {
@@ -57,7 +178,8 @@
     }
   }
 
-  function sanitizePdfFilename(rawName, fallbackTitle) {
+  function sanitizeFilename(rawName, fallbackTitle, expectedExt) {
+    const ext = expectedExt || ".pdf";
     let base = (rawName || "").trim();
     if (!base) base = (fallbackTitle || "").trim();
     if (!base) base = "document";
@@ -69,43 +191,56 @@
 
     if (!base || base === "." || base === "..") base = "document";
 
-    const hasPdfExt = /\.pdf$/i.test(base);
-    const stem = hasPdfExt ? base.slice(0, -4) : base;
+    const knownExtMatch = base.match(/\.(pdf|pptx|ppt)$/i);
+    const stem = knownExtMatch ? base.slice(0, -knownExtMatch[0].length) : base;
     const clippedStem = stem.slice(0, 180).replace(/[.\s]+$/g, "") || "document";
-    return `${clippedStem}.pdf`;
+    return `${clippedStem}${ext}`;
   }
 
-  function pickFilename(contentDisposition, url) {
+  function pickFilename(contentDisposition, url, expectedExt) {
     const fromHeader = parseContentDisposition(contentDisposition);
     const fromUrl = extractNameFromUrl(url);
     const titleFallback =
       document.title && !/^https?:\/\//i.test(document.title) ? document.title : "document";
-    return sanitizePdfFilename(fromHeader || fromUrl, titleFallback);
+    return sanitizeFilename(fromHeader || fromUrl, titleFallback, expectedExt);
   }
 
-  function storeCapturedPdf(buffer, filename, url) {
-    if (!buffer || buffer.byteLength < 5) return;
-    const ownedCopy = buffer.slice(0);
-    captured = {
-      buffer: ownedCopy,
-      filename: sanitizePdfFilename(filename, document.title || "document"),
-      url: url || "",
-      size: ownedCopy.byteLength,
-      capturedAt: Date.now()
-    };
+  function notifyCaptured(filename, size, docType) {
     window.postMessage(
       {
-        type: "PDF_CAPTURED_NOTIFY",
-        filename: captured.filename,
-        size: captured.size
+        type: "DOC_CAPTURED_NOTIFY",
+        filename,
+        size: size || 0,
+        docType: docType || "PDF"
       },
       "*"
     );
   }
 
-  function recordCandidate(url, headers) {
+  function storeCapturedDoc(buffer, filename, url, docInfo) {
+    if (!buffer || buffer.byteLength < 5 || !docInfo) return;
+    const ownedCopy = buffer.slice(0);
+    const cleanName = sanitizeFilename(
+      filename,
+      document.title || "document",
+      docInfo.ext
+    );
+    activeSourceUrl = url || activeSourceUrl;
+    captured = {
+      buffer: ownedCopy,
+      filename: cleanName,
+      url: url || "",
+      mime: docInfo.mime,
+      kind: docInfo.kind,
+      size: ownedCopy.byteLength,
+      capturedAt: Date.now()
+    };
+    notifyCaptured(captured.filename, captured.size, captured.kind);
+  }
+
+  function recordCandidate(url, headers, contentType, contentDisposition, fallbackHint) {
     if (!url || typeof url !== "string" || url.startsWith("data:")) return;
-    const isNew = !candidates.has(url);
+
     const cleanHeaders = {};
     if (headers && typeof headers === "object") {
       for (const [k, v] of Object.entries(headers)) {
@@ -114,16 +249,27 @@
         }
       }
     }
-    candidates.set(url, cleanHeaders);
-    if (isNew && !captured) {
-      window.postMessage(
-        {
-          type: "PDF_CAPTURED_NOTIFY",
-          filename: pickFilename("", url),
-          size: 0
-        },
-        "*"
-      );
+
+    // Re-insert so the most recently seen URL is always last (highest priority).
+    candidates.delete(url);
+    candidates.set(url, {
+      headers: cleanHeaders,
+      contentType: contentType || "",
+      contentDisposition: contentDisposition || "",
+      fallbackHint: fallbackHint || null
+    });
+
+    const isSwitch = activeSourceUrl !== url;
+    if (isSwitch) {
+      activeSourceUrl = url;
+      if (captured?.url !== url) {
+        captured = null;
+      }
+      const hint =
+        inferDocInfoFromMetadata(contentType, contentDisposition, url) ||
+        fallbackHint ||
+        { kind: "PDF", ext: ".pdf", mime: MIME_PDF };
+      notifyCaptured(pickFilename(contentDisposition, url, hint.ext), 0, hint.kind);
     }
   }
 
@@ -144,7 +290,7 @@
     return out;
   }
 
-  function looksLikePdfMetadata(url, contentType, contentDisposition) {
+  function looksLikeDocMetadata(url, contentType, contentDisposition) {
     const ct = (contentType || "").toLowerCase();
     const cd = (contentDisposition || "").toLowerCase();
     const u = (url || "").toLowerCase();
@@ -163,10 +309,13 @@
 
     return (
       ct.includes("pdf") ||
+      ct.includes("powerpoint") ||
+      ct.includes("presentationml") ||
       ct.includes("octet-stream") ||
+      ct.includes("zip") ||
       !ct ||
-      cd.includes(".pdf") ||
-      u.includes(".pdf") ||
+      /\.(pdf|pptx?)(\b|["';]|$)/i.test(cd) ||
+      /\.(pdf|pptx?)(\?|#|$)/i.test(u) ||
       u.includes("exams-media-content")
     );
   }
@@ -178,7 +327,9 @@
       for (const line of raw.split(/\r?\n/)) {
         const idx = line.indexOf(":");
         if (idx > 0) {
-          out[line.slice(0, idx).trim().toLowerCase()] = line.slice(idx + 1).trim();
+          const key = line.slice(0, idx).trim().toLowerCase();
+          const val = line.slice(idx + 1).trim();
+          out[key] = val;
         }
       }
     } catch (_) {}
@@ -200,26 +351,29 @@
     try {
       const ct = response.headers.get("content-type") || "";
       const cd = response.headers.get("content-disposition") || "";
+      const effectiveUrl = response.url || reqUrl;
       const isPartial =
         response.status === 206 || Boolean(response.headers.get("content-range"));
 
       if (isPartial) {
-        if (looksLikePdfMetadata(reqUrl, ct, cd)) {
-          recordCandidate(response.url || reqUrl, reqHeaders);
+        if (looksLikeDocMetadata(effectiveUrl, ct, cd)) {
+          recordCandidate(effectiveUrl, reqHeaders, ct, cd);
         }
         return response;
       }
 
-      if (response.ok && looksLikePdfMetadata(response.url || reqUrl, ct, cd)) {
+      if (response.ok && looksLikeDocMetadata(effectiveUrl, ct, cd)) {
         const clone = response.clone();
         clone
           .arrayBuffer()
           .then((buf) => {
-            if (isPdfMagic(buf)) {
-              storeCapturedPdf(
+            const docInfo = detectDocumentType(buf, ct, cd, effectiveUrl);
+            if (docInfo) {
+              storeCapturedDoc(
                 buf,
-                pickFilename(cd, response.url || reqUrl),
-                response.url || reqUrl
+                pickFilename(cd, effectiveUrl, docInfo.ext),
+                effectiveUrl,
+                docInfo
               );
             }
           })
@@ -257,8 +411,8 @@
           const isPartial = this.status === 206 || Boolean(hdrs["content-range"]);
 
           if (isPartial) {
-            if (looksLikePdfMetadata(url, ct, cd)) {
-              recordCandidate(url, this.__pdfMeta?.headers);
+            if (looksLikeDocMetadata(url, ct, cd)) {
+              recordCandidate(url, this.__pdfMeta?.headers, ct, cd);
             }
             return;
           }
@@ -266,18 +420,33 @@
           if (this.status !== 200 && this.status !== 0) return;
 
           if (this.responseType === "arraybuffer" && this.response instanceof ArrayBuffer) {
-            if (isPdfMagic(this.response)) {
-              storeCapturedPdf(this.response, pickFilename(cd, url), url);
+            const docInfo = detectDocumentType(this.response, ct, cd, url);
+            if (docInfo) {
+              storeCapturedDoc(
+                this.response,
+                pickFilename(cd, url, docInfo.ext),
+                url,
+                docInfo
+              );
             }
           } else if (this.responseType === "blob" && this.response instanceof Blob) {
             const blob = this.response;
-            if (!looksLikePdfMetadata(url, blob.type || ct, cd)) return;
+            if (!looksLikeDocMetadata(url, blob.type || ct, cd)) return;
             blob
               .slice(0, 64)
               .arrayBuffer()
-              .then((head) => (isPdfMagic(head) ? blob.arrayBuffer() : null))
+              .then((head) => (hasMagicHead(head) ? blob.arrayBuffer() : null))
               .then((buf) => {
-                if (buf) storeCapturedPdf(buf, pickFilename(cd, url), url);
+                if (!buf) return;
+                const docInfo = detectDocumentType(buf, blob.type || ct, cd, url);
+                if (docInfo) {
+                  storeCapturedDoc(
+                    buf,
+                    pickFilename(cd, url, docInfo.ext),
+                    url,
+                    docInfo
+                  );
+                }
               })
               .catch(() => {});
           } else if (
@@ -285,7 +454,7 @@
             typeof this.responseText === "string" &&
             this.responseText.slice(0, 64).includes("%PDF-")
           ) {
-            recordCandidate(url, this.__pdfMeta?.headers);
+            recordCandidate(url, this.__pdfMeta?.headers, ct, cd);
           }
         } catch (_) {}
       });
@@ -297,15 +466,21 @@
     const blobUrl = origCreateObjectURL.call(this, obj);
     try {
       if (obj instanceof Blob && obj.size >= 5) {
-        const looksPdf = obj.type === "application/pdf" || !obj.type;
-        if (looksPdf) {
+        if (looksLikeDocMetadata("", obj.type, "")) {
           obj
             .slice(0, 64)
             .arrayBuffer()
-            .then((head) => (isPdfMagic(head) ? obj.arrayBuffer() : null))
+            .then((head) => (hasMagicHead(head) ? obj.arrayBuffer() : null))
             .then((buf) => {
-              if (buf) {
-                storeCapturedPdf(buf, pickFilename("", ""), blobUrl);
+              if (!buf) return;
+              const docInfo = detectDocumentType(buf, obj.type, "", "");
+              if (docInfo) {
+                storeCapturedDoc(
+                  buf,
+                  pickFilename("", "", docInfo.ext),
+                  blobUrl,
+                  docInfo
+                );
               }
             })
             .catch(() => {});
@@ -315,30 +490,98 @@
     return blobUrl;
   };
 
+  function inspectEmbeddedSrc(rawSrc) {
+    if (!rawSrc || typeof rawSrc !== "string" || rawSrc.startsWith("data:")) return null;
+    try {
+      const parsed = new URL(rawSrc, location.href);
+      const host = parsed.hostname.toLowerCase();
+
+      if (host.includes("view.officeapps.live.com") || host.includes("docs.google.com")) {
+        const inner = parsed.searchParams.get("src") || parsed.searchParams.get("url");
+        if (inner) {
+          const hint =
+            inferDocInfoFromMetadata("", "", inner) ||
+            (host.includes("view.officeapps.live.com")
+              ? { kind: "PPTX", ext: ".pptx", mime: MIME_PPTX }
+              : null);
+          return { url: inner, hint };
+        }
+      }
+
+      const hint = inferDocInfoFromMetadata("", "", parsed.href);
+      if (hint) {
+        return { url: parsed.href, hint };
+      }
+
+      if (parsed.href.includes("exams-media-content")) {
+        return { url: parsed.href, hint: null };
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function scanElementForDoc(node) {
+    if (!node || node.nodeType !== 1) return;
+    const elements = [];
+    if (node.matches?.("iframe[src], embed[src], object[data]")) {
+      elements.push(node);
+    }
+    if (node.querySelectorAll) {
+      for (const child of node.querySelectorAll("iframe[src], embed[src], object[data]")) {
+        elements.push(child);
+      }
+    }
+    for (const el of elements) {
+      const rawSrc = el.getAttribute("src") || el.getAttribute("data") || "";
+      const found = inspectEmbeddedSrc(rawSrc);
+      if (found?.url) {
+        recordCandidate(found.url, {}, "", "", found.hint);
+      }
+    }
+  }
+
+  function installDomObserver() {
+    const root = document.documentElement || document;
+    const observer = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        if (m.type === "attributes") {
+          scanElementForDoc(m.target);
+        } else if (m.type === "childList") {
+          for (const added of m.addedNodes) {
+            scanElementForDoc(added);
+          }
+        }
+      }
+    });
+    observer.observe(root, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["src", "data"]
+    });
+  }
+
   function collectFallbackUrls() {
     const ordered = [];
     const seen = new Set();
-    const push = (url, headers = {}) => {
+    const push = (url, meta = {}) => {
       if (!url || typeof url !== "string" || url.startsWith("data:") || seen.has(url)) return;
       seen.add(url);
-      ordered.push({ url, headers });
+      ordered.push({ url, meta });
     };
 
-    for (const [url, headers] of candidates.entries()) {
-      push(url, headers);
+    // Most recently seen candidate first.
+    const entries = Array.from(candidates.entries());
+    for (let i = entries.length - 1; i >= 0; i--) {
+      push(entries[i][0], entries[i][1]);
     }
 
     try {
       const domNodes = document.querySelectorAll("iframe[src], embed[src], object[data]");
       for (const el of domNodes) {
-        const src = el.getAttribute("src") || el.getAttribute("data") || "";
-        if (/\.pdf(\?|#|$)|exams-media-content|^blob:/i.test(src)) {
-          try {
-            push(new URL(src, location.href).href);
-          } catch (_) {
-            push(src);
-          }
-        }
+        const rawSrc = el.getAttribute("src") || el.getAttribute("data") || "";
+        const found = inspectEmbeddedSrc(rawSrc);
+        if (found?.url) push(found.url, { fallbackHint: found.hint });
       }
     } catch (_) {}
 
@@ -346,83 +589,182 @@
       const resources = performance.getEntriesByType("resource") || [];
       for (let i = resources.length - 1; i >= 0; i--) {
         const name = resources[i]?.name || "";
-        if (/\.pdf(\?|#|$)|exams-media-content/i.test(name)) {
+        if (/\.(pdf|pptx?)(\?|#|$)|exams-media-content/i.test(name)) {
           push(name);
         }
       }
     } catch (_) {}
 
-    if (/\.pdf(\?|#|$)/i.test(location.href) || document.contentType === "application/pdf") {
+    if (
+      /\.(pdf|pptx?)(\?|#|$)/i.test(location.href) ||
+      document.contentType === MIME_PDF
+    ) {
       push(location.href);
     }
 
     return ordered;
   }
 
-  async function resolvePdfPayload() {
+  async function tryFetchUrl(url, headers) {
+    const attempts = [
+      { credentials: "include", headers },
+      { credentials: "omit" }
+    ];
+    for (const init of attempts) {
+      try {
+        const res = await origFetch(url, init);
+        if (!res.ok || res.status === 206) continue;
+        const ct = res.headers.get("content-type") || "";
+        const cd = res.headers.get("content-disposition") || "";
+        const buf = await res.arrayBuffer();
+        const docInfo = detectDocumentType(buf, ct, cd, res.url || url);
+        if (docInfo) {
+          return { buf, ct, cd, finalUrl: res.url || url, docInfo };
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  async function resolveDocPayload() {
     if (captured?.buffer && captured.buffer.byteLength >= 5) {
       return {
         buffer: captured.buffer.slice(0),
-        filename: captured.filename
+        filename: captured.filename,
+        mime: captured.mime,
+        docType: captured.kind
       };
     }
 
+    // If a specific activeSourceUrl was detected (e.g. a newly switched PPT iframe),
+    // try fetching it first; if CORS blocks page fetch, return directUrl rather than
+    // falling back to an older PDF from earlier in the SPA session.
+    if (activeSourceUrl) {
+      const meta = candidates.get(activeSourceUrl) || {};
+      const fetched = await tryFetchUrl(activeSourceUrl, meta.headers);
+      if (fetched) {
+        const name = pickFilename(fetched.cd, fetched.finalUrl, fetched.docInfo.ext);
+        storeCapturedDoc(fetched.buf, name, fetched.finalUrl, fetched.docInfo);
+        return {
+          buffer: fetched.buf.slice(0),
+          filename: name,
+          mime: fetched.docInfo.mime,
+          docType: fetched.docInfo.kind
+        };
+      }
+      if (/^https?:/i.test(activeSourceUrl)) {
+        const hint =
+          inferDocInfoFromMetadata(
+            meta.contentType,
+            meta.contentDisposition,
+            activeSourceUrl
+          ) ||
+          meta.fallbackHint ||
+          { kind: "PPTX", ext: ".pptx", mime: MIME_PPTX };
+        return {
+          directUrl: activeSourceUrl,
+          filename: pickFilename(meta.contentDisposition, activeSourceUrl, hint.ext),
+          mime: hint.mime,
+          docType: hint.kind
+        };
+      }
+    }
+
+    const fallbackList = collectFallbackUrls();
+
+    // Fallback 1: Fetch candidate/resource/embedded viewer URLs from active page session.
+    for (const { url, meta } of fallbackList) {
+      const fetched = await tryFetchUrl(url, meta?.headers);
+      if (fetched) {
+        const name = pickFilename(fetched.cd, fetched.finalUrl, fetched.docInfo.ext);
+        storeCapturedDoc(fetched.buf, name, fetched.finalUrl, fetched.docInfo);
+        return {
+          buffer: fetched.buf.slice(0),
+          filename: name,
+          mime: fetched.docInfo.mime,
+          docType: fetched.docInfo.kind
+        };
+      }
+    }
+
+    // Fallback 2: PDF.js viewer instance (when pdf.worker.js fetched bytes directly).
     try {
       const app = window.PDFViewerApplication;
       if (app?.pdfDocument?.getData) {
         const data = await app.pdfDocument.getData();
-        if (data && data.byteLength >= 5 && isPdfMagic(data)) {
+        if (data && data.byteLength >= 5 && hasMagicHead(data) === "PDF") {
           const owned = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
           const name = pickFilename(
             app.contentDispositionFilename ? `filename="${app.contentDispositionFilename}"` : "",
-            app.url || ""
+            app.url || "",
+            ".pdf"
           );
-          storeCapturedPdf(owned, name, app.url || "");
-          return { buffer: owned.slice(0), filename: name };
+          const docInfo = { kind: "PDF", ext: ".pdf", mime: MIME_PDF };
+          storeCapturedDoc(owned, name, app.url || "", docInfo);
+          return {
+            buffer: owned.slice(0),
+            filename: name,
+            mime: MIME_PDF,
+            docType: "PDF"
+          };
         }
       }
     } catch (_) {}
 
-    for (const { url, headers } of collectFallbackUrls()) {
-      try {
-        const res = await origFetch(url, {
-          credentials: "include",
-          headers
-        });
-        if (!res.ok || res.status === 206) continue;
-        const buf = await res.arrayBuffer();
-        if (isPdfMagic(buf)) {
-          const name = pickFilename(res.headers.get("content-disposition"), res.url || url);
-          storeCapturedPdf(buf, name, res.url || url);
-          return { buffer: buf.slice(0), filename: name };
-        }
-      } catch (_) {}
+    // Fallback 3: Cross-origin embedded viewer URL (e.g. Office Online src=) blocked by CORS in page fetch,
+    // pass directUrl to background.js so chrome.downloads.download can download it.
+    for (const { url, meta } of fallbackList) {
+      if (/^https?:/i.test(url)) {
+        const hint =
+          inferDocInfoFromMetadata(meta?.contentType, meta?.contentDisposition, url) ||
+          meta?.fallbackHint ||
+          { kind: "PPTX", ext: ".pptx", mime: MIME_PPTX };
+        return {
+          directUrl: url,
+          filename: pickFilename(meta?.contentDisposition, url, hint.ext),
+          mime: hint.mime,
+          docType: hint.kind
+        };
+      }
     }
 
     return null;
   }
 
+  installDomObserver();
+
   window.addEventListener("load", () => {
-    if (captured) return;
+    scanElementForDoc(document.documentElement);
+
+    if (window === window.top) {
+      const selfEmbedded = inspectEmbeddedSrc(location.href);
+      if (selfEmbedded?.url) {
+        recordCandidate(selfEmbedded.url, {}, "", "", selfEmbedded.hint);
+        return;
+      }
+    }
+
+    if (captured || activeSourceUrl) return;
     try {
       const app = window.PDFViewerApplication;
       if (app?.pdfDocument) {
         const name = pickFilename(
           app.contentDispositionFilename ? `filename="${app.contentDispositionFilename}"` : "",
-          app.url || ""
+          app.url || "",
+          ".pdf"
         );
-        window.postMessage({ type: "PDF_CAPTURED_NOTIFY", filename: name, size: 0 }, "*");
+        notifyCaptured(name, 0, "PDF");
       }
     } catch (_) {}
   });
 
   window.addEventListener("message", async (event) => {
-    if (event.source !== window || event.data?.type !== "GET_CAPTURED_PDF") return;
+    if (event.source !== window || event.data?.type !== "GET_CAPTURED_DOC") return;
     const requestId = event.data.requestId;
-    const payload = await resolvePdfPayload().catch(() => null);
+    const payload = await resolveDocPayload().catch(() => null);
     window.postMessage(
       {
-        type: "CAPTURED_PDF_RESULT",
+        type: "CAPTURED_DOC_RESULT",
         requestId,
         payload
       },

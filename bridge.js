@@ -10,18 +10,22 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function removePdfPopup() {
+function getAccentColor(docType) {
+  return docType === "PPT" || docType === "PPTX" ? "#d24726" : "#2563eb";
+}
+
+function removeDocPopup() {
   const existing = document.getElementById(POPUP_HOST_ID);
   if (existing) existing.remove();
   popupState = null;
 }
 
-function renderPdfPopup(filename, size) {
+function renderDocPopup(filename, size, docType) {
   const parent = document.body || document.documentElement;
   if (!parent) {
     document.addEventListener(
       "DOMContentLoaded",
-      () => renderPdfPopup(filename, size),
+      () => renderDocPopup(filename, size, docType),
       { once: true }
     );
     return;
@@ -86,10 +90,10 @@ function renderPdfPopup(filename, size) {
         font-size: 12px;
         font-weight: 600;
         cursor: pointer;
-        transition: background 0.15s ease;
+        transition: filter 0.15s ease;
       }
       .btn:hover:not(:disabled) {
-        background: #1d4ed8;
+        filter: brightness(0.9);
       }
       .btn:disabled {
         opacity: 0.7;
@@ -115,9 +119,9 @@ function renderPdfPopup(filename, size) {
     const card = document.createElement("div");
     card.className = "card";
 
-    const badge = document.createElement("span");
-    badge.className = "badge";
-    badge.textContent = "PDF";
+    const badgeEl = document.createElement("span");
+    badgeEl.className = "badge";
+    badgeEl.textContent = "PDF";
 
     const meta = document.createElement("div");
     meta.className = "meta";
@@ -142,14 +146,14 @@ function renderPdfPopup(filename, size) {
     closeBtn.textContent = "\u00d7";
 
     closeBtn.addEventListener("click", () => {
-      removePdfPopup();
+      removeDocPopup();
     });
 
     downloadBtn.addEventListener("click", () => {
       if (downloadBtn.disabled) return;
       downloadBtn.disabled = true;
       downloadBtn.textContent = "Saving...";
-      chrome.runtime.sendMessage({ type: "TRIGGER_PDF_DOWNLOAD" }, (res) => {
+      chrome.runtime.sendMessage({ type: "TRIGGER_DOC_DOWNLOAD" }, (res) => {
         const err = chrome.runtime.lastError;
         downloadBtn.disabled = false;
         if (!err && res?.ok) {
@@ -163,30 +167,35 @@ function renderPdfPopup(filename, size) {
       });
     });
 
-    card.append(badge, meta, downloadBtn, closeBtn);
+    card.append(badgeEl, meta, downloadBtn, closeBtn);
     shadow.append(style, card);
     parent.appendChild(host);
-    popupState = { nameEl, subEl, downloadBtn };
+    popupState = { badgeEl, nameEl, subEl, downloadBtn };
   }
 
   if (popupState) {
+    const typeLabel = docType || "PDF";
+    const accent = getAccentColor(typeLabel);
     const label = filename || "document.pdf";
     const sizeText = formatBytes(size);
+    popupState.badgeEl.textContent = typeLabel;
+    popupState.badgeEl.style.background = accent;
+    popupState.downloadBtn.style.background = accent;
     popupState.nameEl.textContent = label;
     popupState.nameEl.title = label;
     popupState.subEl.textContent = sizeText ? `Ready \u2022 ${sizeText}` : "Ready to download";
   }
 }
 
-function bufferToDataUrl(buffer) {
+function bufferToDataUrl(buffer, mime) {
   return new Promise((resolve, reject) => {
-    const blob = new Blob([buffer], { type: "application/pdf" });
+    const blob = new Blob([buffer], { type: mime || "application/pdf" });
     const reader = new FileReader();
     reader.onloadend = () => {
       if (typeof reader.result === "string") {
         resolve(reader.result);
       } else {
-        reject(new Error("Failed to encode PDF as Data URL"));
+        reject(new Error("Failed to encode document as Data URL"));
       }
     };
     reader.onerror = () => reject(reader.error || new Error("FileReader error"));
@@ -194,8 +203,8 @@ function bufferToDataUrl(buffer) {
   });
 }
 
-function triggerDirectBlobDownload(buffer, filename) {
-  const blob = new Blob([buffer], { type: "application/pdf" });
+function triggerDirectBlobDownload(buffer, filename, mime) {
+  const blob = new Blob([buffer], { type: mime || "application/pdf" });
   const blobUrl = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = blobUrl;
@@ -210,12 +219,13 @@ function triggerDirectBlobDownload(buffer, filename) {
 }
 
 window.addEventListener("message", (event) => {
-  if (event.source !== window || event.data?.type !== "PDF_CAPTURED_NOTIFY") return;
+  if (event.source !== window || event.data?.type !== "DOC_CAPTURED_NOTIFY") return;
   chrome.runtime.sendMessage(
     {
-      type: "PDF_CAPTURED_NOTIFY",
+      type: "DOC_CAPTURED_NOTIFY",
       filename: event.data.filename,
-      size: event.data.size
+      size: event.data.size,
+      docType: event.data.docType || "PDF"
     },
     () => {
       void chrome.runtime.lastError;
@@ -224,19 +234,19 @@ window.addEventListener("message", (event) => {
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg?.type === "SHOW_PDF_POPUP") {
-    renderPdfPopup(msg.filename, msg.size);
+  if (msg?.type === "SHOW_DOC_POPUP") {
+    renderDocPopup(msg.filename, msg.size, msg.docType);
     sendResponse({ ok: true });
     return false;
   }
 
-  if (msg?.type === "HIDE_PDF_POPUP") {
-    removePdfPopup();
+  if (msg?.type === "HIDE_DOC_POPUP") {
+    removeDocPopup();
     sendResponse({ ok: true });
     return false;
   }
 
-  if (msg?.type !== "REQUEST_PDF") return false;
+  if (msg?.type !== "REQUEST_DOC") return false;
 
   const requestId = `${Date.now()}_${Math.random()}`;
   let settled = false;
@@ -254,32 +264,42 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }, REQUEST_TIMEOUT_MS);
 
   async function onMessage(event) {
-    if (event.source !== window || event.data?.type !== "CAPTURED_PDF_RESULT") return;
+    if (event.source !== window || event.data?.type !== "CAPTURED_DOC_RESULT") return;
     if (event.data.requestId !== requestId || settled) return;
     settled = true;
     cleanup();
 
     const raw = event.data.payload;
-    if (!raw?.buffer) {
+    if (!raw?.buffer && !raw?.directUrl) {
       sendResponse({ payload: null });
       return;
     }
 
     const filename = raw.filename || "document.pdf";
+    const mime = raw.mime || "application/pdf";
+    const docType = raw.docType || "PDF";
+
+    if (raw.directUrl && !raw.buffer) {
+      sendResponse({
+        payload: { directUrl: raw.directUrl, filename, size: 0, docType }
+      });
+      return;
+    }
+
     const size = raw.buffer.byteLength || 0;
 
     try {
       if (size > MAX_MESSAGE_BYTES) {
-        triggerDirectBlobDownload(raw.buffer, filename);
-        sendResponse({ payload: { downloadedDirectly: true, filename, size } });
+        triggerDirectBlobDownload(raw.buffer, filename, mime);
+        sendResponse({ payload: { downloadedDirectly: true, filename, size, docType } });
         return;
       }
-      const dataUrl = await bufferToDataUrl(raw.buffer);
-      sendResponse({ payload: { dataUrl, filename, size } });
+      const dataUrl = await bufferToDataUrl(raw.buffer, mime);
+      sendResponse({ payload: { dataUrl, filename, size, docType } });
     } catch (_) {
       try {
-        triggerDirectBlobDownload(raw.buffer, filename);
-        sendResponse({ payload: { downloadedDirectly: true, filename, size } });
+        triggerDirectBlobDownload(raw.buffer, filename, mime);
+        sendResponse({ payload: { downloadedDirectly: true, filename, size, docType } });
       } catch (_) {
         sendResponse({ payload: null });
       }
@@ -287,6 +307,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   window.addEventListener("message", onMessage);
-  window.postMessage({ type: "GET_CAPTURED_PDF", requestId }, "*");
+  window.postMessage({ type: "GET_CAPTURED_DOC", requestId }, "*");
   return true;
 });

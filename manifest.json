@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Examly PDF Downloader",
-  "version": "1.0.0",
-  "description": "Captures PDF bytes from active page/viewer sessions and downloads them cleanly.",
+  "name": "PDF & PPT Session Downloader",
+  "version": "1.6.0",
+  "description": "Captures PDF, PPT, and PPTX bytes from active page/viewer sessions and downloads them cleanly.",
   "permissions": ["downloads", "webNavigation"],
   "host_permissions": ["http://*/*", "https://*/*"],
   "content_scripts": [

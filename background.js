@@ -1,5 +1,10 @@
 const capturedFrameByTab = new Map();
+const docMetaByTab = new Map();
 const inFlightTabs = new Set();
+
+function getBadgeColor(docType) {
+  return docType === "PPT" || docType === "PPTX" ? "#d24726" : "#1a73e8";
+}
 
 function setBadge(tabId, text, color) {
   chrome.action.setBadgeText({ tabId, text }).catch(() => {});
@@ -66,29 +71,33 @@ async function getCandidateFrameIds(tabId) {
   return ordered;
 }
 
-async function downloadPdfForTab(tabId) {
+async function downloadDocForTab(tabId) {
   if (!tabId || inFlightTabs.has(tabId)) return false;
   inFlightTabs.add(tabId);
 
   try {
     const frameIds = await getCandidateFrameIds(tabId);
     for (const frameId of frameIds) {
-      const res = await sendToFrame(tabId, frameId, { type: "REQUEST_PDF" });
+      const res = await sendToFrame(tabId, frameId, { type: "REQUEST_DOC" });
       const payload = res?.payload;
       if (!payload) continue;
 
+      const docType = payload.docType || docMetaByTab.get(tabId)?.docType || "PDF";
+      const restoreColor = getBadgeColor(docType);
+
       if (payload.downloadedDirectly) {
-        flashBadge(tabId, "OK", "#188038", "PDF", "#1a73e8");
+        flashBadge(tabId, "OK", "#188038", docType, restoreColor);
         return true;
       }
 
-      if (payload.dataUrl) {
+      const downloadTarget = payload.dataUrl || payload.directUrl;
+      if (downloadTarget) {
         const ok = await downloadDataUrl(
-          payload.dataUrl,
+          downloadTarget,
           payload.filename || "document.pdf"
         );
         if (ok) {
-          flashBadge(tabId, "OK", "#188038", "PDF", "#1a73e8");
+          flashBadge(tabId, "OK", "#188038", docType, restoreColor);
           return true;
         }
       }
@@ -104,24 +113,28 @@ async function downloadPdfForTab(tabId) {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const tabId = sender.tab?.id;
 
-  if (msg?.type === "PDF_CAPTURED_NOTIFY" && tabId != null) {
+  if (msg?.type === "DOC_CAPTURED_NOTIFY" && tabId != null) {
+    const docType = msg.docType || "PDF";
+    const badgeColor = getBadgeColor(docType);
     capturedFrameByTab.set(tabId, sender.frameId ?? 0);
-    setBadge(tabId, "PDF", "#1a73e8");
+    docMetaByTab.set(tabId, { docType, filename: msg.filename || "" });
+    setBadge(tabId, docType, badgeColor);
     if (msg.filename) {
       chrome.action
         .setTitle({ tabId, title: `Download: ${msg.filename}` })
         .catch(() => {});
     }
     sendToFrame(tabId, 0, {
-      type: "SHOW_PDF_POPUP",
+      type: "SHOW_DOC_POPUP",
       filename: msg.filename || "document.pdf",
-      size: msg.size || 0
+      size: msg.size || 0,
+      docType
     });
     return false;
   }
 
-  if (msg?.type === "TRIGGER_PDF_DOWNLOAD" && tabId != null) {
-    downloadPdfForTab(tabId).then((ok) => sendResponse({ ok }));
+  if (msg?.type === "TRIGGER_DOC_DOWNLOAD" && tabId != null) {
+    downloadDocForTab(tabId).then((ok) => sendResponse({ ok }));
     return true;
   }
 
@@ -131,13 +144,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === "loading") {
     capturedFrameByTab.delete(tabId);
+    docMetaByTab.delete(tabId);
     setBadge(tabId, "");
-    chrome.action.setTitle({ tabId, title: "Download captured PDF" }).catch(() => {});
+    chrome.action.setTitle({ tabId, title: "Download captured PDF/PPT" }).catch(() => {});
   }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   capturedFrameByTab.delete(tabId);
+  docMetaByTab.delete(tabId);
 });
 
 chrome.action.onClicked.addListener(async (tab) => {
@@ -146,5 +161,5 @@ chrome.action.onClicked.addListener(async (tab) => {
     return;
   }
 
-  await downloadPdfForTab(tab.id);
+  await downloadDocForTab(tab.id);
 });

@@ -32,6 +32,15 @@ function sendToFrame(tabId, frameId, message) {
   });
 }
 
+function clearTabDoc(tabId) {
+  if (tabId == null) return;
+  capturedFrameByTab.delete(tabId);
+  docMetaByTab.delete(tabId);
+  setBadge(tabId, "");
+  chrome.action.setTitle({ tabId, title: "Download captured PDF/PPT" }).catch(() => {});
+  sendToFrame(tabId, 0, { type: "HIDE_DOC_POPUP" });
+}
+
 function downloadDataUrl(url, filename) {
   return new Promise((resolve) => {
     chrome.downloads.download({ url, filename, saveAs: true }, (downloadId) => {
@@ -69,6 +78,37 @@ async function getCandidateFrameIds(tabId) {
 
   push(0);
   return ordered;
+}
+
+async function verifyActiveDocForTab(tabId) {
+  if (!capturedFrameByTab.has(tabId)) return;
+  const activeFrameId = capturedFrameByTab.get(tabId);
+
+  if (activeFrameId === 0) {
+    const ping = await sendToFrame(tabId, 0, { type: "PING_DOC" });
+    if (capturedFrameByTab.get(tabId) === 0 && ping && ping.hasDoc === false) {
+      clearTabDoc(tabId);
+    }
+    return;
+  }
+
+  try {
+    const frames = await chrome.webNavigation.getAllFrames({ tabId });
+    const liveFrame = (frames || []).find(
+      (f) => f.frameId === activeFrameId && !f.errorOccurred
+    );
+    if (!liveFrame) {
+      if (capturedFrameByTab.get(tabId) === activeFrameId) {
+        clearTabDoc(tabId);
+      }
+      return;
+    }
+
+    const ping = await sendToFrame(tabId, activeFrameId, { type: "PING_DOC" });
+    if (capturedFrameByTab.get(tabId) === activeFrameId && ping && ping.hasDoc === false) {
+      clearTabDoc(tabId);
+    }
+  } catch (_) {}
 }
 
 async function downloadDocForTab(tabId) {
@@ -133,6 +173,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
 
+  if (msg?.type === "DOC_CLEARED_NOTIFY" && tabId != null) {
+    const senderFrameId = sender.frameId ?? 0;
+    const activeFrameId = capturedFrameByTab.get(tabId);
+    if (senderFrameId === 0 || activeFrameId === senderFrameId) {
+      clearTabDoc(tabId);
+    }
+    return false;
+  }
+
+  if (msg?.type === "VERIFY_ACTIVE_DOC" && tabId != null) {
+    verifyActiveDocForTab(tabId);
+    return false;
+  }
+
   if (msg?.type === "TRIGGER_DOC_DOWNLOAD" && tabId != null) {
     downloadDocForTab(tabId).then((ok) => sendResponse({ ok }));
     return true;
@@ -141,12 +195,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return false;
 });
 
+chrome.webNavigation.onBeforeNavigate.addListener((details) => {
+  if (details.tabId == null || details.tabId < 0) return;
+  if (details.frameId === 0 || capturedFrameByTab.get(details.tabId) === details.frameId) {
+    clearTabDoc(details.tabId);
+  }
+});
+
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === "loading") {
-    capturedFrameByTab.delete(tabId);
-    docMetaByTab.delete(tabId);
-    setBadge(tabId, "");
-    chrome.action.setTitle({ tabId, title: "Download captured PDF/PPT" }).catch(() => {});
+    clearTabDoc(tabId);
   }
 });
 

@@ -1,21 +1,20 @@
-# Examly PDF & PPT Downloader
+# Parul eLearning & Examly Downloader
 
-A lightweight Manifest V3 Chrome extension for downloading **PDF**, **PPT**, and **PPTX** course materials from **Examly** (such as [`https://paruluniversity844.examly.io/`](https://paruluniversity844.examly.io/)).
-
-Examly serves media assets from `exams-media-content.examly.io` and renders them via PDF.js or embedded Office Online viewers (`view.officeapps.live.com`), where opening the raw file URL directly or using a plain download request often fails with `Forbidden`. This extension captures documents directly from your active page session and provides a one-click download button.
+A personal Manifest V3 Chrome extension for downloading **PDF**, **PPT**, and **PPTX** course materials from **Parul University's eLearning** and **Examly** portals (such as [`https://paruluniversity844.examly.io/`](https://paruluniversity844.examly.io/)) where direct links fail with `403 Forbidden` or expire outside the active browser session.
 
 ## Features
 
-- **Supports PDF, PPT, and PPTX**: Automatically detects PDF (`%PDF-`), PPTX (`PK\x03\x04` / `presentationml`), and legacy PPT (`OLE2` / `ms-powerpoint`) files and preserves the correct `.pdf`, `.pptx`, or `.ppt` extension.
-- **Bottom-Right Floating Popup**: Displays a compact in-page popup in the bottom-right corner whenever a document is detected, with filename, size, **Download** button, and **×** dismiss control.
-- **SPA-Aware Auto-Switching**: Watches Angular SPA navigation and dynamically mounted `<iframe>` / `<embed>` / `<object>` viewers (including Microsoft Office Online `view.officeapps.live.com` embeds), automatically updating the popup and toolbar badge between `PDF`, `PPT`, and `PPTX` as you switch items.
-- **Session-Safe Capture**: Intercepts `fetch`, `XMLHttpRequest` (Angular `HttpClient`), and `URL.createObjectURL` in the `MAIN` world, handles HTTP `206` range streams, reads `PDFViewerApplication.pdfDocument.getData()` when available, and falls back to `chrome.downloads.download` for cross-origin viewer URLs.
+- **Built for Parul University eLearning & Examly**: Captures documents directly from active browser sessions, PDF.js viewers, Microsoft Office Online (`view.officeapps.live.com`), and embedded `<iframe/embed/object>` viewers.
+- **Supports PDF, PPT, and PPTX**: Automatically verifies PDF (`%PDF-`), PPTX (`PK\x03\x04` / `presentationml`), and legacy PPT (`OLE2` / `ms-powerpoint`) files and preserves the correct `.pdf`, `.pptx`, or `.ppt` extension.
+- **Context-Aware Bottom-Right Popup**: Displays a compact in-page popup in the bottom-right corner only while a PDF, PPT, or PPTX is active on the current view, and automatically hides it and clears the badge when navigating to normal pages (such as tests, forms, or coding exercises).
+- **SPA-Aware Auto-Switching**: Watches SPA navigation (`pushState` / `replaceState` / `popstate` / `hashchange`), child frame unloads, and dynamically mounted or removed `<iframe>` / `<embed>` / `<object>` / `<canvas>` viewers so stale documents from previous views never persist.
+- **Session-Safe Download**: Handles HTTP `206` range streams, reads `PDFViewerApplication.pdfDocument.getData()` when available, and falls back to `chrome.downloads.download` for cross-origin viewer URLs.
 
 ## Installation
 
 1. Clone or download this repository:
    ```bash
-   git clone https://github.com/spiyush09/examly-pdf-ppt-downloader.git
+   git clone https://github.com/spiyush09/parul-elearning-examly-downloader.git
    ```
 2. Open `chrome://extensions` in Google Chrome.
 3. Enable **Developer mode** (top-right toggle).
@@ -23,21 +22,14 @@ Examly serves media assets from `exams-media-content.examly.io` and renders them
 
 ## Usage
 
-1. Open [`https://paruluniversity844.examly.io/`](https://paruluniversity844.examly.io/) (if the tab was already open before loading/reloading the extension, refresh the page once so the content scripts attach).
-2. Open any **PDF** or **PPT/PPTX** lesson in your course.
+1. Open Parul University's **eLearning** or **Examly** portal (if a tab was already open before loading/reloading the extension, refresh the page once so the content scripts attach).
+2. Open any **PDF** or **PPT/PPTX** material.
 3. A small **Download** popup appears in the **bottom-right corner** showing **`PDF`**, **`PPT`**, or **`PPTX`** (the extension toolbar badge also updates to match).
-4. Click **Download** on the popup (or click the extension icon) to save the file.
+4. Click **Download** on the popup (or click the extension icon) to save the file. Navigating to a normal non-document page automatically hides the popup.
 
 ## Project Structure
 
 - `manifest.json` — Manifest V3 permissions (`downloads`, `webNavigation`) and `MAIN` / `ISOLATED` world content scripts across all frames.
-- `interceptor.js` — `MAIN` world hook for `fetch`, `XMLHttpRequest`, `URL.createObjectURL`, `PDFViewerApplication`, and DOM `MutationObserver` viewer detection.
+- `interceptor.js` — `MAIN` world hooks for `fetch`, `XMLHttpRequest`, `URL.createObjectURL`, `PDFViewerApplication`, SPA navigation, and DOM viewer observation.
 - `bridge.js` — `ISOLATED` world content script that renders the Shadow DOM bottom-right popup and relays payloads to the service worker.
-- `background.js` — MV3 service worker that manages badges, queries frames via `chrome.webNavigation.getAllFrames`, and triggers `chrome.downloads.download`.
-
-## Fallback Guidance
-
-If a file is streamed or rendered in a way that blocks byte capture and direct download:
-
-1. **Viewer Print / Save**: Open the viewer's print menu (or press `Ctrl+P`) and choose **Save as PDF**.
-2. **DevTools Network**: Open **DevTools → Network**, filter by `exams-media-content`, `pdf`, or `ppt`, right-click the request → **Copy → Copy as fetch** to inspect request headers.
+- `background.js` — MV3 service worker that manages tab/frame state, toolbar badges, `chrome.webNavigation` frame checks, and `chrome.downloads.download`.

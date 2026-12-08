@@ -1,8 +1,10 @@
 const MAX_MESSAGE_BYTES = 35 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 15000;
+const PING_TIMEOUT_MS = 600;
 const POPUP_HOST_ID = "__pdf_session_dl_host";
 
 let popupState = null;
+let popupGeneration = 0;
 
 function formatBytes(bytes) {
   if (!bytes || bytes <= 0) return "";
@@ -15,17 +17,20 @@ function getAccentColor(docType) {
 }
 
 function removeDocPopup() {
+  popupGeneration += 1;
   const existing = document.getElementById(POPUP_HOST_ID);
   if (existing) existing.remove();
   popupState = null;
 }
 
-function renderDocPopup(filename, size, docType) {
+function renderDocPopup(filename, size, docType, gen = ++popupGeneration) {
+  if (gen !== popupGeneration) return;
+
   const parent = document.body || document.documentElement;
   if (!parent) {
     document.addEventListener(
       "DOMContentLoaded",
-      () => renderDocPopup(filename, size, docType),
+      () => renderDocPopup(filename, size, docType, gen),
       { once: true }
     );
     return;
@@ -219,18 +224,43 @@ function triggerDirectBlobDownload(buffer, filename, mime) {
 }
 
 window.addEventListener("message", (event) => {
-  if (event.source !== window || event.data?.type !== "DOC_CAPTURED_NOTIFY") return;
-  chrome.runtime.sendMessage(
-    {
-      type: "DOC_CAPTURED_NOTIFY",
-      filename: event.data.filename,
-      size: event.data.size,
-      docType: event.data.docType || "PDF"
-    },
-    () => {
+  if (event.source !== window) return;
+
+  if (event.data?.type === "DOC_CAPTURED_NOTIFY") {
+    chrome.runtime.sendMessage(
+      {
+        type: "DOC_CAPTURED_NOTIFY",
+        filename: event.data.filename,
+        size: event.data.size,
+        docType: event.data.docType || "PDF"
+      },
+      () => {
+        void chrome.runtime.lastError;
+      }
+    );
+    return;
+  }
+
+  if (event.data?.type === "DOC_CLEARED_NOTIFY") {
+    removeDocPopup();
+    chrome.runtime.sendMessage({ type: "DOC_CLEARED_NOTIFY" }, () => {
       void chrome.runtime.lastError;
-    }
-  );
+    });
+    return;
+  }
+
+  if (event.data?.type === "VERIFY_ACTIVE_DOC") {
+    chrome.runtime.sendMessage({ type: "VERIFY_ACTIVE_DOC" }, () => {
+      void chrome.runtime.lastError;
+    });
+  }
+});
+
+window.addEventListener("pagehide", () => {
+  removeDocPopup();
+  chrome.runtime.sendMessage({ type: "DOC_CLEARED_NOTIFY" }, () => {
+    void chrome.runtime.lastError;
+  });
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -244,6 +274,35 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     removeDocPopup();
     sendResponse({ ok: true });
     return false;
+  }
+
+  if (msg?.type === "PING_DOC") {
+    const requestId = `ping_${Date.now()}_${Math.random()}`;
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timeout);
+      window.removeEventListener("message", onPong);
+    };
+
+    const timeout = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      sendResponse({ hasDoc: false });
+    }, PING_TIMEOUT_MS);
+
+    function onPong(event) {
+      if (event.source !== window || event.data?.type !== "DOC_PING_RESULT") return;
+      if (event.data.requestId !== requestId || settled) return;
+      settled = true;
+      cleanup();
+      sendResponse({ hasDoc: Boolean(event.data.hasDoc) });
+    }
+
+    window.addEventListener("message", onPong);
+    window.postMessage({ type: "PING_DOC_STATE", requestId }, "*");
+    return true;
   }
 
   if (msg?.type !== "REQUEST_DOC") return false;

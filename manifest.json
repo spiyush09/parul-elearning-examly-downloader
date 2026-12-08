@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "PDF & PPT Session Downloader",
-  "version": "1.6.0",
-  "description": "Captures PDF, PPT, and PPTX bytes from active page/viewer sessions and downloads them cleanly.",
+  "name": "Parul eLearning & Examly Downloader",
+  "version": "1.6.1",
+  "description": "Personal Chrome extension for downloading PDF, PPT, and PPTX course materials from Parul University eLearning and Examly sessions.",
   "permissions": ["downloads", "webNavigation"],
   "host_permissions": ["http://*/*", "https://*/*"],
   "content_scripts": [
@@ -25,7 +25,7 @@
     }
   ],
   "action": {
-    "default_title": "Download captured PDF"
+    "default_title": "Download captured PDF/PPT"
   },
   "background": {
     "service_worker": "background.js"
